@@ -18,6 +18,8 @@ MAX_AGE_S = 3 * 3600
 REFRESH_EVERY_S = 2 * 3600  # the background refresher renews every crop well before MAX_AGE_S
 PRICE_CROPS = ("Onion", "Potato", "Tomato", "Garlic", "Soyabean")
 FETCH_TIMEOUT_S = 20
+RETRY_AFTER_FAIL_S = 600  # after a failed live fetch, use the snapshot for a while instead of waiting again
+_failed_at: dict[str, float] = {}
 SNAPSHOT = DATA / "price_snapshot.json"
 
 
@@ -49,12 +51,17 @@ def market_prices(commodity: str) -> dict[str, Any]:
     path = CACHE / "prices" / f"{state}_{commodity}.json".replace(" ", "_")
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
-    try:
-        return _fetch_and_save(commodity, state, path)
-    except (requests.RequestException, ValueError) as error:
-        snapshot = json.loads(SNAPSHOT.read_text(encoding="utf-8")).get(commodity, {"records": []})
-        return {"commodity": commodity, "state": state, "source": f"snapshot (live fetch failed: {type(error).__name__})",
-                "fetched_at": snapshot.get("fetched_at"), "records": snapshot.get("records", [])}
+    if time.time() - _failed_at.get(commodity, 0.0) < RETRY_AFTER_FAIL_S:
+        error: Exception = requests.ConnectionError("recent live fetch failed")
+    else:
+        try:
+            return _fetch_and_save(commodity, state, path)
+        except (requests.RequestException, ValueError) as caught:
+            _failed_at[commodity] = time.time()
+            error = caught
+    snapshot = json.loads(SNAPSHOT.read_text(encoding="utf-8")).get(commodity, {"records": []})
+    return {"commodity": commodity, "state": state, "source": f"snapshot (live fetch failed: {type(error).__name__})",
+            "fetched_at": snapshot.get("fetched_at"), "records": snapshot.get("records", [])}
 
 
 def refresh_all() -> None:
