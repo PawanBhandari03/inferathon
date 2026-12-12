@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import ingest, ledger, pipeline, sie
 from .config import INBOX, ROOT, RUNTIME, env, model, rules
-from .prices import reference_price
+from .prices import reference_price, start_background_refresh
 
 WEB = ROOT / "web"
 UPLOADS = RUNTIME / "uploads"
@@ -368,6 +368,8 @@ def warmup() -> dict[str, Any]:
 
 @app.on_event("startup")
 def _warm_on_start() -> None:
+    if env("DATA_GOV_IN_KEY"):
+        start_background_refresh()
     if not DEMO and env("SIE_API_KEY"):
         _start_warm()
 

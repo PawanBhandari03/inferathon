@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import statistics
+import threading
 import time
 from datetime import datetime
 from typing import Any
@@ -14,6 +15,9 @@ from .config import CACHE, DATA, env, rules
 
 RESOURCE = "https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070"
 MAX_AGE_S = 3 * 3600
+REFRESH_EVERY_S = 2 * 3600  # the background refresher renews every crop well before MAX_AGE_S
+PRICE_CROPS = ("Onion", "Potato", "Tomato", "Garlic", "Soyabean")
+FETCH_TIMEOUT_S = 20
 SNAPSHOT = DATA / "price_snapshot.json"
 
 
@@ -24,32 +28,59 @@ def _fetch(commodity: str, state: str) -> list[dict[str, Any]]:
     params = {"api-key": key, "format": "json", "limit": 200,
               "filters[state.keyword]": state, "filters[commodity]": commodity}
     # data.gov.in stalls requests sent with python-requests' default User-Agent.
-    response = requests.get(RESOURCE, params=params, timeout=60, headers={"User-Agent": "hisaab-ai/0.1"})
+    response = requests.get(RESOURCE, params=params, timeout=FETCH_TIMEOUT_S, headers={"User-Agent": "hisaab-ai/0.1"})
     response.raise_for_status()
     return response.json().get("records", [])
 
 
+def _fetch_and_save(commodity: str, state: str, path: Any) -> dict[str, Any]:
+    records = _fetch(commodity, state)
+    payload = {"commodity": commodity, "state": state, "source": "live", "fetched_at":
+               datetime.now().astimezone().isoformat(timespec="seconds"), "records": records}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return payload
+
+
 def market_prices(commodity: str) -> dict[str, Any]:
-    """Records for the commodity in the agent's state, from cache when fresh, else live, else the snapshot."""
+    """Records for the commodity in the agent's state: the saved copy when there is one (renewed in the
+    background, so a visitor never waits on data.gov.in), else a live fetch, else the snapshot."""
     state = rules()["agent"]["state"]
     path = CACHE / "prices" / f"{state}_{commodity}.json".replace(" ", "_")
-    if path.exists() and time.time() - path.stat().st_mtime < MAX_AGE_S:
+    if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     try:
-        records = _fetch(commodity, state)
-        payload = {"commodity": commodity, "state": state, "source": "live", "fetched_at":
-                   datetime.now().astimezone().isoformat(timespec="seconds"), "records": records}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        return payload
+        return _fetch_and_save(commodity, state, path)
     except (requests.RequestException, ValueError) as error:
-        if path.exists():
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            payload["source"] = f"cached (live fetch failed: {type(error).__name__})"
-            return payload
         snapshot = json.loads(SNAPSHOT.read_text(encoding="utf-8")).get(commodity, {"records": []})
         return {"commodity": commodity, "state": state, "source": f"snapshot (live fetch failed: {type(error).__name__})",
                 "fetched_at": snapshot.get("fetched_at"), "records": snapshot.get("records", [])}
+
+
+def refresh_all() -> None:
+    """Renew every crop's saved prices from data.gov.in; a failure keeps the previous copy."""
+    state = rules()["agent"]["state"]
+    for crop in PRICE_CROPS:
+        path = CACHE / "prices" / f"{state}_{crop}.json".replace(" ", "_")
+        if path.exists() and time.time() - path.stat().st_mtime < MAX_AGE_S / 2:
+            continue
+        try:
+            _fetch_and_save(crop, state, path)
+        except (requests.RequestException, ValueError):
+            pass
+
+
+def start_background_refresh() -> None:
+    """Keep prices fresh in a background thread, so no request ever waits for a live fetch."""
+    def loop() -> None:
+        while True:
+            try:
+                refresh_all()
+            except Exception:  # never let the refresher die
+                pass
+            time.sleep(REFRESH_EVERY_S)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def reference_price(commodity: str) -> dict[str, Any]:
