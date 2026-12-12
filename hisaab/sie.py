@@ -138,11 +138,17 @@ def extract(model: str, purpose: str, *, text: str | None = None, images: list[b
             options: dict[str, Any] | None = None, source: bytes | None = None) -> dict[str, Any]:
     """source: the original file's bytes. When given, the saved reply is keyed on it rather than on the converted
     image or audio, which differs by ffmpeg and Pillow version (the hosted demo must find the shipped replies)."""
-    item = Item(text=text) if text is not None else Item(images=images) if images else Item(audio=audio)
     media = {"source": source} if source is not None else {"images": images, "audio": audio}
     args = {"text": text, **media, "schema": output_schema, "options": options}
-    return cached_call("extract", model, purpose, args, lambda: client().extract(
-        model, item, output_schema=output_schema, options=options, provision_timeout_s=WAIT_S))
+
+    def work() -> Any:
+        # audio may be a function, so a slow conversion (ffmpeg) only runs when there is no saved reply
+        clip = audio() if callable(audio) else audio
+        item = Item(text=text) if text is not None else Item(images=images) if images else Item(audio=clip)
+        return client().extract(model, item, output_schema=output_schema, options=options,
+                                provision_timeout_s=WAIT_S)
+
+    return cached_call("extract", model, purpose, args, work)
 
 
 def score(model: str, purpose: str, query: str, docs: list[str], instruction: str | None = None) -> list[float]:

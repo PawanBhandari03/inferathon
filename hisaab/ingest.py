@@ -68,8 +68,10 @@ def to_wav(path: Path) -> bytes | None:
 
 
 def transcribe(path: Path) -> dict[str, Any]:
-    wav = None if path.suffix.lower() == ".wav" else to_wav(path)
-    audio = {"data": wav, "format": "wav"} if wav else {"data": path.read_bytes(), "format": path.suffix.lower().lstrip(".")}
+    def audio() -> dict[str, Any]:
+        wav = None if path.suffix.lower() == ".wav" else to_wav(path)
+        return {"data": wav, "format": "wav"} if wav else {"data": path.read_bytes(), "format": path.suffix.lower().lstrip(".")}
+
     reply = sie.extract(model("transcribe"), "transcribe the voice note", audio=audio, source=path.read_bytes())
     data = reply.get("data") if isinstance(reply.get("data"), dict) else {}
     segments = data.get("segments")
